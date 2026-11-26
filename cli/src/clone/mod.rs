@@ -8,11 +8,15 @@
 //! cloned: setting up a block clone costs more than writing a few KB.
 
 mod copy;
+#[cfg(target_os = "linux")]
+mod ficlone;
 pub mod fixup;
 #[cfg(windows)]
 mod refs;
 
 pub use copy::Copy;
+#[cfg(target_os = "linux")]
+pub use ficlone::Ficlone;
 pub use fixup::Fixup;
 #[cfg(windows)]
 pub use refs::Refs;
@@ -63,8 +67,32 @@ pub fn providers() -> Vec<Box<dyn CloneProvider>> {
     vec![
         #[cfg(windows)]
         Box::new(Refs),
+        #[cfg(target_os = "linux")]
+        Box::new(Ficlone),
         Box::new(Copy),
     ]
+}
+
+/// Clone a small file inside `dir` with `p` and check the contents survive.
+/// Cleans up after itself.
+pub fn probe_clone(p: &dyn CloneProvider, dir: &Path) -> io::Result<()> {
+    let id = std::process::id();
+    let a = dir.join(format!(".copse-probe-{id}-a"));
+    let b = dir.join(format!(".copse-probe-{id}-b"));
+    let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let result = (|| -> io::Result<()> {
+        File::create(&a)?.write_all(&data)?;
+        let dst = fs::OpenOptions::new().write(true).create_new(true).open(&b)?;
+        p.clone_file(&File::open(&a)?, &dst)?;
+        drop(dst);
+        if fs::read(&b)? != data {
+            return Err(io::Error::other("cloned contents differ"));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+    result
 }
 
 /// The best supported provider, plus why each better one was rejected.
@@ -153,7 +181,10 @@ pub fn clone_tree(
                 len: m.len(),
                 mtime: m.modified()?,
                 created: m.created().ok(),
+                #[cfg(windows)]
                 readonly: m.permissions().readonly(),
+                #[cfg(unix)]
+                mode: std::os::unix::fs::PermissionsExt::mode(&m.permissions()),
             });
         }
     }
@@ -220,8 +251,14 @@ struct FileEntry {
     mtime: SystemTime,
     /// Creation time. Git for Windows reports it as st_ctime, so it must match
     /// the copied index too, or the first `git status` rehashes every file.
+    #[cfg_attr(not(windows), allow(dead_code))]
     created: Option<SystemTime>,
+    #[cfg(windows)]
     readonly: bool,
+    /// Permission bits. Git tracks the executable bit (100755 vs 100644), so a
+    /// lost `x` shows up as a modified file in every workspace.
+    #[cfg(unix)]
+    mode: u32,
 }
 
 enum How {
@@ -230,7 +267,8 @@ enum How {
     Rewritten,
 }
 
-/// Create `to` with `from`'s contents, mtime and read-only flag, using one handle.
+/// Create `to` with `from`'s contents, mtime and permissions (Unix mode bits, or
+/// the read-only flag on Windows), using one handle.
 ///
 /// The copied index holds the template's stat data (mtime, ctime, size), so both
 /// times must survive the clone for git to trust it without rehashing.
@@ -267,6 +305,12 @@ fn materialize(
         write_contents(from, &dst, e.len)?;
     }
     dst.set_times(file_times(e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dst.set_permissions(fs::Permissions::from_mode(e.mode & 0o7777))?;
+    }
+    #[cfg(windows)]
     if e.readonly {
         let mut perms = dst.metadata()?.permissions();
         perms.set_readonly(true);

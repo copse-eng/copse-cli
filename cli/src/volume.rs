@@ -103,11 +103,14 @@ mod imp {
     use std::path::Path;
     use std::process::Command;
 
-    // Copy-on-write providers for macOS/Linux arrive in M3; until then report
-    // the filesystem but never claim clone support.
+    /// `can_clone` is a guess from the filesystem name: whether reflink actually
+    /// works can depend on mkfs options (XFS `reflink=1`), so the clone providers
+    /// confirm it with a live probe.
     pub fn info(path: &Path) -> io::Result<VolumeInfo> {
         let id = std::fs::metadata(path)?.dev();
-        Ok(VolumeInfo { root: mount_point(path), fs: fs_name(path), id, can_clone: false })
+        let fs = fs_name(path);
+        let can_clone = cfg!(target_os = "linux") && matches!(fs.as_str(), "btrfs" | "xfs" | "bcachefs");
+        Ok(VolumeInfo { root: mount_point(path), fs, id, can_clone })
     }
 
     fn mount_point(path: &Path) -> std::path::PathBuf {

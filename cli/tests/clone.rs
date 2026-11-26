@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const OLD: Duration = Duration::from_secs(1_600_000_000);
+/// Regular files in the test tree (Unix adds an executable script).
+const FILES: u64 = if cfg!(unix) { 7 } else { 6 };
 
 /// Build a source tree. Returns whether links could be created (Windows needs
 /// Developer Mode for symlinks), so link assertions can be skipped otherwise.
@@ -29,6 +31,14 @@ fn build_tree(src: &Path, outside: &Path) -> bool {
     let mut p = fs::metadata(&ro).unwrap().permissions();
     p.set_readonly(true);
     fs::set_permissions(&ro, p).unwrap();
+
+    // Git tracks the executable bit; losing it dirties the file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(src.join("a/run.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(src.join("a/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let inside_target = src.join("node_modules/.pnpm/pkg@1/node_modules/pkg");
     let outside_target = outside.to_path_buf();
@@ -63,6 +73,13 @@ fn check_tree(src: &Path, dst: &Path, symlinks: bool) {
     assert!(!dst.join(".git").exists(), ".git should be skipped");
     assert!(fs::metadata(dst.join("readonly.txt")).unwrap().permissions().readonly());
     assert!(!fs::metadata(dst.join("top.txt")).unwrap().permissions().readonly());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst.join("a/run.sh")), 0o755, "executable bit");
+        assert_eq!(mode(&dst.join("top.txt")), mode(&src.join("top.txt")));
+    }
 
     // The junction / pnpm-style link must point into dst, not back at src.
     let pkg = dst.join("node_modules/pkg");
@@ -91,7 +108,7 @@ fn run(provider: &dyn CloneProvider, root: &Path) -> clone::Stats {
     let symlinks = build_tree(&src, &outside);
     let stats = clone_tree(provider, &src, &dst, &|rel| rel == Path::new(".git"), None).unwrap();
     check_tree(&src, &dst, symlinks);
-    assert_eq!(stats.files, 6);
+    assert_eq!(stats.files, FILES);
     stats
 }
 
@@ -99,7 +116,7 @@ fn run(provider: &dyn CloneProvider, root: &Path) -> clone::Stats {
 fn copy_provider_clones_tree() {
     let tmp = tempfile::tempdir().unwrap();
     let s = run(&clone::Copy, tmp.path());
-    assert_eq!((s.cloned, s.copied), (0, 6));
+    assert_eq!((s.cloned, s.copied), (0, FILES));
 }
 
 #[test]
@@ -126,7 +143,27 @@ fn refs_provider_block_clones_tree() {
     // big.bin (3 MB) is always cloned. Small files are cloned too when the write
     // probe finds antivirus scanning, otherwise written; either way all 6 land.
     assert!(s.write_probe_us.is_some());
-    assert_eq!(s.cloned + s.copied, 6);
-    let expect_cloned = if s.clone_min_bytes == 0 { 6 } else { 1 };
+    assert_eq!(s.cloned + s.copied, FILES);
+    let expect_cloned = if s.clone_min_bytes == 0 { FILES } else { 1 };
+    assert_eq!(s.cloned, expect_cloned, "probe {:?} µs/file", s.write_probe_us);
+}
+
+/// Needs a reflink filesystem (Btrfs, XFS with reflink=1):
+/// `COPSE_TEST_REFLINK_DIR=/mnt/xfs/copse-test cargo test -p copse -- --ignored`
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn ficlone_provider_reflinks_tree() {
+    let base = PathBuf::from(std::env::var("COPSE_TEST_REFLINK_DIR").expect("set COPSE_TEST_REFLINK_DIR"));
+    fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(&base).unwrap();
+    let p = clone::Ficlone;
+    assert_eq!(p.supported(tmp.path(), &tmp.path().join("dst")), clone::Support::Yes);
+    let (provider, rejected) = clone::detect(tmp.path(), &tmp.path().join("dst"));
+    assert_eq!(provider.name(), "linux-ficlone", "rejected: {rejected:?}");
+    let s = run(&p, tmp.path());
+    assert!(s.write_probe_us.is_some());
+    assert_eq!(s.cloned + s.copied, FILES);
+    let expect_cloned = if s.clone_min_bytes == 0 { FILES } else { 1 };
     assert_eq!(s.cloned, expect_cloned, "probe {:?} µs/file", s.write_probe_us);
 }

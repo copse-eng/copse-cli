@@ -3,8 +3,6 @@
 use crate::clone::{self, CloneProvider};
 use crate::{git, volume};
 use anyhow::Result;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
@@ -180,22 +178,7 @@ fn volume_line(r: &mut Report, label: &str, path: &Path) -> Option<volume::Volum
 
 /// Clone a small file next to the target and check the contents survive.
 fn probe(p: &dyn CloneProvider, target: &Path) -> Result<()> {
-    let dir = volume::existing_ancestor(target)?;
-    let id = std::process::id();
-    let a = dir.join(format!(".copse-probe-{id}-a"));
-    let b = dir.join(format!(".copse-probe-{id}-b"));
-    let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
-    let result = (|| -> Result<()> {
-        fs::File::create(&a)?.write_all(&data)?;
-        let dst = fs::OpenOptions::new().write(true).create_new(true).open(&b)?;
-        p.clone_file(&fs::File::open(&a)?, &dst)?;
-        drop(dst);
-        anyhow::ensure!(fs::read(&b)? == data, "cloned contents differ");
-        Ok(())
-    })();
-    let _ = fs::remove_file(&a);
-    let _ = fs::remove_file(&b);
-    result
+    Ok(clone::probe_clone(p, &volume::existing_ancestor(target)?)?)
 }
 
 #[cfg(windows)]
@@ -209,7 +192,7 @@ fn windows_checks(r: &mut Report, repo: &Path) {
     let link = dir.join(format!(".copse-symlink-probe-{}", std::process::id()));
     match std::os::windows::fs::symlink_file(&dir, &link) {
         Ok(()) => {
-            let _ = fs::remove_file(&link);
+            let _ = std::fs::remove_file(&link);
             r.line(Level::Ok, "symlinks", "can create symlinks");
         }
         Err(e) => r.line(
