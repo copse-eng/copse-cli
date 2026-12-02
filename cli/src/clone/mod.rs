@@ -125,6 +125,9 @@ pub struct Stats {
     /// Result of the write probe that chose `clone_min_bytes` (µs per small file).
     pub write_probe_us: Option<f64>,
     pub elapsed: Duration,
+    /// Unix: each new file's stat data after it was written, by path relative to
+    /// the destination, for [`crate::index::patch`]. Empty on Windows.
+    pub file_stats: Vec<(PathBuf, crate::index::Stat)>,
 }
 
 /// Clone the tree at `src` into `dst` (which must not exist, or be empty).
@@ -211,19 +214,24 @@ pub fn clone_tree(
     let cloned = AtomicU64::new(0);
     let copied = AtomicU64::new(0);
     let rewritten = AtomicU64::new(0);
-    files.par_iter().try_for_each(|e| -> Result<()> {
-        let (from, to) = (src.join(&e.rel), dst.join(&e.rel));
-        let fix = fixup.filter(|f| f.matches(&e.rel));
-        let how = materialize(provider, &from, &to, e, clone_min_bytes, fix).with_context(|| format!("cloning {}", from.display()))?;
-        match how {
-            How::Cloned => &cloned,
-            How::Written => &copied,
-            How::Rewritten => &rewritten,
-        }
-        .fetch_add(1, Ordering::Relaxed);
-        bytes.fetch_add(e.len, Ordering::Relaxed);
-        Ok(())
-    })?;
+    let stats_out: Vec<Option<crate::index::Stat>> = files
+        .par_iter()
+        .map(|e| -> Result<_> {
+            let (from, to) = (src.join(&e.rel), dst.join(&e.rel));
+            let fix = fixup.filter(|f| f.matches(&e.rel));
+            let (how, stat) =
+                materialize(provider, &from, &to, e, clone_min_bytes, fix).with_context(|| format!("cloning {}", from.display()))?;
+            match how {
+                How::Cloned => &cloned,
+                How::Written => &copied,
+                How::Rewritten => &rewritten,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(e.len, Ordering::Relaxed);
+            Ok(stat)
+        })
+        .collect::<Result<_>>()?;
+    let file_stats = files.iter().zip(stats_out).filter_map(|(e, s)| Some((e.rel.clone(), s?))).collect();
 
     for rel in &links {
         recreate_link(&src, &dst, rel)
@@ -242,6 +250,7 @@ pub fn clone_tree(
         clone_min_bytes,
         write_probe_us,
         elapsed: start.elapsed(),
+        file_stats,
     })
 }
 
@@ -279,7 +288,7 @@ fn materialize(
     e: &FileEntry,
     clone_min: u64,
     fixup: Option<&Fixup>,
-) -> io::Result<How> {
+) -> io::Result<(How, Option<crate::index::Stat>)> {
     let dst = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
     let mut how = How::Written;
     if let Some(f) = fixup {
@@ -316,7 +325,13 @@ fn materialize(
         perms.set_readonly(true);
         dst.set_permissions(perms)?;
     }
-    Ok(how)
+    // Last, so the ctime includes the time and permission changes above. Nothing
+    // touches the file after this (closing it doesn't change its ctime).
+    #[cfg(unix)]
+    let stat = Some(crate::index::Stat::from_metadata(&dst.metadata()?));
+    #[cfg(not(unix))]
+    let stat = None;
+    Ok((how, stat))
 }
 
 fn file_times(e: &FileEntry) -> fs::FileTimes {

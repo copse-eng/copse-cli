@@ -143,20 +143,21 @@ fn relaxed_stat_is_per_workspace() {
     assert_index_trusted(&ws);
 }
 
-#[cfg(windows)]
+/// Windows keeps creation times; Unix writes the new inode/ctime into the copied
+/// index. Either way git trusts it with its full checks and no extra config.
 #[test]
-fn windows_needs_no_stat_config() {
+fn needs_no_stat_config() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, _, _) = repo(tmp.path());
     ok(copse(&repo, &["init"]));
-    ok(copse(&repo, &["new", "plain"]));
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["config", "--local", "--get", "extensions.worktreeConfig"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "creation-time preservation should make the extension unnecessary");
+    let out = ok(copse(&repo, &["new", "plain"]));
+    assert!(!out.contains("relaxed stat"), "index patch fell back:\n{out}");
+    let ws = tmp.path().join("app.copse").join("plain");
+    for (dir, key) in [(&repo, "extensions.worktreeConfig"), (&ws, "core.checkStat"), (&ws, "core.trustctime")] {
+        let out = Command::new("git").arg("-C").arg(dir).args(["config", "--get", key]).output().unwrap();
+        assert!(!out.status.success(), "{key} should not be set in {}", dir.display());
+    }
+    assert_index_trusted(&ws);
 }
 
 #[test]

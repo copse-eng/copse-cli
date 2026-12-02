@@ -12,7 +12,7 @@ $ copse new feature-a
 
 Use it anywhere you'd reach for `git worktree add`, especially when you make lots of worktrees: one per agent, per PR review, per experiment. There, checkout + `pnpm install` + a build every time adds up.
 
-> **Status: early.** Works end to end on Windows with a ReFS Dev Drive. On Linux and macOS it works, but copies files instead of cloning them, so it's slower (copy-on-write support is next). Expect rough edges and breaking changes.
+> **Status: early.** Works end to end on Windows with a ReFS Dev Drive and on Linux with Btrfs or XFS (reflink). On macOS, and on filesystems without copy-on-write (NTFS, ext4), it works but copies files instead of cloning them, so it's slower and uses full disk space. Expect rough edges and breaking changes.
 
 ## How it works
 
@@ -89,11 +89,12 @@ fix_paths = [".venv/pyvenv.cfg"]
 | Windows, ReFS / Dev Drive | Block cloning ✓   | The main target today.                                      |
 | Windows, NTFS             | Full copy         | Works, but slow and uses full disk space. `doctor` says so. |
 | macOS (APFS)              | Full copy for now | `clonefile` support planned.                                |
-| Linux (Btrfs, XFS)        | Full copy for now | Reflink support planned.                                    |
+| Linux (Btrfs, XFS)        | Reflink ✓         | XFS needs `reflink=1` (the mkfs default since xfsprogs 5.1). |
+| Linux, ext4               | Full copy         | Works, but slower and uses full disk space.                 |
 
 The template and the workspaces must be on the **same volume**: copy-on-write doesn't work across volumes.
 
-On Linux and macOS, a cloned file always gets a new inode number and change time, which Git would otherwise compare against the copied index. So `copse new` sets `core.checkStat=minimal` and `core.trustctime=false` in each workspace's own config (via `extensions.worktreeConfig`). Your main worktree and the template keep Git's full checks.
+On Linux and macOS, a cloned file always gets a new inode number and change time, which Git compares against the copied index. So `copse new` writes each new file's inode and change time into the workspace's copy of the index, and Git trusts it with its full checks. If it can't (e.g. a split index), it says so and falls back to `core.checkStat=minimal` and `core.trustctime=false` in that workspace's own config only.
 
 ### Windows setup
 
@@ -128,7 +129,6 @@ Vite is a fast case: pnpm hard-links from its store, so install takes seconds. T
 
 ## Roadmap
 
-- Copy-on-write on macOS (`clonefile`, including whole-directory clones) and Linux (reflink).
-- Write each new file's inode and change time into the copied index, so Unix workspaces need no relaxed stat settings.
+- Copy-on-write on macOS (`clonefile`, including whole-directory clones).
 - `snapshot` / `diff` between workspaces, and `status` / `sync` with upstream changes and `git merge-tree` conflict prediction.
 - Examples for agent workflows: one workspace per task.

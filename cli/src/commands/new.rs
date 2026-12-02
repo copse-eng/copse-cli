@@ -2,7 +2,8 @@
 //!
 //! 1. `git worktree add --no-checkout` at the template's commit (registers, writes nothing).
 //! 2. Clone the template's files in, including ignored ones (node_modules, target/...).
-//! 3. Copy the template's index. Cloned files keep their mtime and creation time,
+//! 3. Copy the template's index. Cloned files keep their mtime (and on Windows their
+//!    creation time), and on Unix we write each new file's inode and ctime into it,
 //!    so the index's stat data matches and git trusts it without rehashing.
 //! 4. `git checkout -b <branch> [<from>]` rewrites only files that differ.
 //! 5. `new.post_create` hooks.
@@ -52,22 +53,62 @@ pub struct Args {
     /// Skip `new.post_create` hooks.
     #[arg(long)]
     pub no_hooks: bool,
-    /// Force the Unix stat config (checkStat=minimal) on any platform. For testing.
+    /// Use the relaxed stat config (checkStat=minimal) instead of patching the
+    /// index, on any platform. For testing the fallback.
     #[arg(long, hide = true)]
     pub relaxed_stat: bool,
 }
 
-/// On Unix a cloned file always gets a new inode and ctime, which git compares
-/// against the copied index, so the first `git status` would rehash every file.
-/// Windows avoids that by restoring creation time (git's st_ctime there).
-/// Planned replacement: write the new inode/ctime into the index (docs/plan.md, M3).
-fn needs_relaxed_stat() -> bool {
-    !cfg!(windows)
+/// Copy the template's index to `dst`. On Unix a cloned file always gets a new
+/// inode and ctime, which git compares against the index (the first `git status`
+/// would rehash every file), so write the new values into the copy. Windows needs
+/// nothing: cloned files keep their creation time, which is git's st_ctime there.
+///
+/// Returns false if the index couldn't be patched (it's then copied as is).
+fn copy_index(src: &Path, dst: &Path, stats: &clone::Stats, repo: &Path) -> Result<bool> {
+    if cfg!(windows) {
+        fs::copy(src, dst).context("copying the template's index")?;
+        return Ok(true);
+    }
+    let mut data = fs::read(src).context("reading the template's index")?;
+    let result = (|| -> Result<_> {
+        let hash = crate::index::HashKind::from_object_format(&git::run(repo, &["rev-parse", "--show-object-format"])?)?;
+        let by_path = stats.file_stats.iter().map(|(rel, s)| (index_path(rel), *s)).collect();
+        let mut patched = data.clone();
+        crate::index::patch(&mut patched, hash, &by_path)?;
+        Ok(patched)
+    })();
+    let ok = match result {
+        Ok(patched) => {
+            data = patched;
+            true
+        }
+        Err(e) => {
+            eprintln!("! couldn't update the copied index ({e:#}); using relaxed stat checks in this workspace");
+            false
+        }
+    };
+    fs::write(dst, &data).context("writing the workspace's index")?;
+    Ok(ok)
 }
 
-/// Make git in `dest` compare only mtime, size and mode, which survive the clone.
-/// The settings go in the workspace's own config, so the main worktree and the
-/// template keep git's full checks.
+/// A relative path as the index stores it: bytes, `/`-separated.
+fn index_path(rel: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        rel.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        rel.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
+/// Fallback when the index can't be patched: make git in `dest` compare only
+/// mtime, size and mode, which survive the clone. The settings go in the
+/// workspace's own config, so the main worktree and the template keep git's
+/// full checks.
 fn set_relaxed_stat(main: &Path, dest: &Path) -> Result<()> {
     // With worktreeConfig on, these shared settings would apply to every worktree
     // (git-worktree(1), "Configuration file"). Rare outside bare-repo setups.
@@ -231,10 +272,13 @@ fn populate(
     let fixup = clone::Fixup::new(&globs, template, dest)?;
     let stats = clone::clone_tree(provider, template, dest, skip, Some(&fixup))?;
 
-    // 3. Index, plus (Unix) the config that lets git trust it.
+    // 3. Index, with stat data that matches the new files.
     let dest_gitdir = git::native_path(&git::run(dest, &["rev-parse", "--absolute-git-dir"])?);
-    fs::copy(tmpl_gitdir.join("index"), dest_gitdir.join("index")).context("copying the template's index")?;
-    if args.relaxed_stat || needs_relaxed_stat() {
+    let (src_index, dst_index) = (tmpl_gitdir.join("index"), dest_gitdir.join("index"));
+    if args.relaxed_stat {
+        fs::copy(&src_index, &dst_index).context("copying the template's index")?;
+        set_relaxed_stat(main, dest)?;
+    } else if !copy_index(&src_index, &dst_index, &stats, template)? {
         set_relaxed_stat(main, dest)?;
     }
 

@@ -35,6 +35,11 @@ check "status clean"                   test -z "$(g status --porcelain)"
 check "index matches HEAD tree"        test "$(g write-tree)" = "$(g rev-parse 'HEAD^{tree}')"
 check "diff-index clean"               g diff-index --quiet HEAD --
 check "files match index (rehash all)" sh -c "git -C '$W' update-index -q --really-refresh && git -C '$W' diff --quiet"
+check "no relaxed stat config"         sh -c "! git -C '$W' config --get core.checkStat && ! git -C '$W' config --get core.trustctime"
+if [ "$(uname)" = Linux ]; then
+  # copse writes each new file's inode into the copied index (index.rs).
+  check "index inodes match files"     sh -c "git -C '$W' ls-files --debug | awk '/^[^ ]/{p=\$0} /ino:/{print \$4\"\t\"p}' | head -200 | while IFS=\$(printf '\t') read -r ino f; do test -L \"$W/\$f\" && continue; test \"\$(stat -c %i \"$W/\$f\")\" = \"\$ino\" || { echo \"\$f: index \$ino, file \$(stat -c %i \"$W/\$f\")\"; exit 1; }; done"
+fi
 check "executable bits match index"    sh -c "git -C '$W' ls-files -s | awk '\$1==\"100755\"{sub(/^[^\t]*\t/,\"\");print}' | while IFS= read -r f; do test -x \"$W/\$f\" || { echo \"\$f\"; exit 1; }; done"
 
 # A normal worktree of the repo
