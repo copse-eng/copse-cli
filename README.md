@@ -12,7 +12,7 @@ $ copse new feature-a
 
 Use it anywhere you'd reach for `git worktree add`, especially when you make lots of worktrees: one per agent, per PR review, per experiment. There, checkout + `pnpm install` + a build every time adds up.
 
-> **Status: early.** Works end to end on Windows with a ReFS Dev Drive and on Linux with Btrfs or XFS (reflink). On macOS, and on filesystems without copy-on-write (NTFS, ext4), it works but copies files instead of cloning them, so it's slower and uses full disk space. Expect rough edges and breaking changes.
+> **Status: early.** copse is meant to be used with filesystems that support copy-on-write: a ReFS Dev Drive on Windows, Btrfs or XFS on Linux. macOS (APFS) support is planned. Expect rough edges and breaking changes.
 
 ## How it works
 
@@ -84,13 +84,13 @@ fix_paths = [".venv/pyvenv.cfg"]
 
 ## Platform support
 
-| Platform                  | Cloning           | Notes                                                       |
-| ------------------------- | ----------------- | ----------------------------------------------------------- |
-| Windows, ReFS / Dev Drive | Block cloning ✓   | The main target today.                                      |
-| Windows, NTFS             | Full copy         | Works, but slow and uses full disk space. `doctor` says so. |
-| macOS (APFS)              | Full copy for now | `clonefile` support planned.                                |
+| Platform                  | Cloning           | Notes                                                        |
+| ------------------------- | ----------------- | ------------------------------------------------------------ |
+| Windows, ReFS / Dev Drive | Block cloning ✓   | The main target today.                                       |
+| Windows, NTFS             | Full copy         | No copy-on-write. Use a Dev Drive.                           |
+| macOS (APFS)              | Full copy for now | `clonefile` support planned.                                 |
 | Linux (Btrfs, XFS)        | Reflink ✓         | XFS needs `reflink=1` (the mkfs default since xfsprogs 5.1). |
-| Linux, ext4               | Full copy         | Works, but slower and uses full disk space.                 |
+| Linux, ext4               | Full copy         | No copy-on-write.                                            |
 
 The template and the workspaces must be on the **same volume**: copy-on-write doesn't work across volumes.
 
@@ -99,7 +99,9 @@ On Linux and macOS, a cloned file always gets a new inode number and change time
 ### Windows setup
 
 - **Use a Dev Drive** (ReFS) for the repo and workspaces. NTFS can't block-clone.
-- **Defender is the biggest factor.** Real-time scanning of each new file is what limits copse's speed. With it on, `copse new` adapts by cloning every file (cloned files cost the scanner far less), but it's still about 4× slower than with an exclusion. Exclude the Dev Drive (or the workspaces folder), or turn on Dev Drive performance mode. `copse doctor` measures this and tells you.
+- **Reduce Defender scanning on the Dev Drive** with either of these:
+    - **Exclusion:** Windows Security → Virus & threat protection → Manage settings → Exclusions → Add an exclusion → Folder, and pick the Dev Drive (or the workspaces folder). Or from an admin PowerShell: `Add-MpPreference -ExclusionPath '<dev_drive>:\'`.
+    - **Performance mode:** Windows Security → Virus & threat protection → Manage settings → Dev Drive protection → On. Check that the drive is trusted with `fsutil devdrv query <dev_drive>:` (trust it with `fsutil devdrv trust <dev_drive>:` if not).
 - Turn on long paths for deep `node_modules`: `git config --global core.longpaths true`.
 
 ## Benchmarks
@@ -110,8 +112,6 @@ Windows 11, ReFS Dev Drive excluded from Defender, Git 2.56. Harness in [`bench/
 | --------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------- |
 | vite (38,685 files, 664 MB after install + build)   | `worktree add` + `pnpm install` + build: **~10.2s** (24.3s with a cold pnpm store) | **2.4–3.5s**, ready to build |
 | linux (97,358 tracked files, 1.7 GB, checkout only) | `worktree add` + `status`: **~6.1s**                                               | **~4.0s**                    |
-
-Vite is a fast case: pnpm hard-links from its store, so install takes seconds. The slower a repo's install and build, the bigger the gap. With Defender scanning E: (no exclusion), the Linux checkout-only case is about 2× _slower_ than Git, because copse is unsigned and Defender scans its writes far more heavily than `git.exe`'s.
 
 ## Things to know
 
@@ -130,5 +130,4 @@ Vite is a fast case: pnpm hard-links from its store, so install takes seconds. T
 ## Roadmap
 
 - Copy-on-write on macOS (`clonefile`, including whole-directory clones).
-- `snapshot` / `diff` between workspaces, and `status` / `sync` with upstream changes and `git merge-tree` conflict prediction.
-- Examples for agent workflows: one workspace per task.
+- `snapshot` / `diff` between workspaces
